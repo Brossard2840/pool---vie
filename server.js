@@ -212,13 +212,32 @@ const live = createLive(pool, { getConfig, setConfig, seasonId: () => seasonId()
   onUpdated: async () => { await linkUnlinked(); await checkLeader(); }, onGame: (...a) => gameHighlights(...a) });
 
 // Exploits des joueurs du pool pendant les matchs d'hier et d'aujourd'hui (pas lors du rattrapage de la saison).
-async function gameHighlights(gameId, game, rows) {
+async function gameHighlights(gameId, game, rows, before = new Map()) {
   if (!game.game_date || String(game.game_date) < addDays(live.todayET(), -1)) return;
   const ids = rows.map(r => r.nhl_id);
   const { rows: owned } = await pool.query(`
     SELECT p.nhl_id, p.name, t.name AS team, t.id AS team_id FROM players p JOIN picks pk ON pk.player_id=p.id JOIN teams t ON t.id=pk.team_id
     WHERE p.nhl_id = ANY($1::int[])`, [ids]);
   const final = ['FINAL', 'OFF'].includes(game.state);
+  // Chaque point d'un joueur du pool : avis à son pooler seulement (catégorie « Points de mes joueurs »).
+  const score = `${game.away || ''} ${game.away_score ?? ''}-${game.home_score ?? ''} ${game.home || ''}`.trim();
+  for (const o of owned) {
+    const r = rows.find(x => x.nhl_id === o.nhl_id), b = before.get(o.nhl_id) || {};
+    const dg = r.goals - (b.goals || 0), da = r.assists - (b.assists || 0);
+    const short = o.name.split(' ').slice(-1)[0];
+    if (dg > 0 || da > 0) {
+      const what = dg > 0 ? (dg > 1 ? `🚨 ${dg} buts de ${o.name} !` : `🚨 But de ${o.name} !`) : (da > 1 ? `🍎 ${da} passes de ${o.name}` : `🍎 Passe de ${o.name}`);
+      notify({ kind: 'mypoints', audience: `team:${o.team_id}`, title: what,
+        body: `${short} ce soir : ${r.goals} B, ${r.assists} A · ${score}`, link: '#/direct',
+        dedupe: `pt:${gameId}:${o.nhl_id}:${r.goals}:${r.assists}` });
+    }
+    // Gardien : victoire (2 pts), défaite en prolongation (1 pt), blanchissage (+1), à la fin du match.
+    if (final && (r.wins || r.ot_losses) && !(b.wins || b.ot_losses)) {
+      const pts = 2 * r.wins + r.ot_losses + r.shutouts;
+      notify({ kind: 'mypoints', audience: `team:${o.team_id}`, title: r.wins ? `🥅 Victoire de ${o.name}${r.shutouts ? ' par blanchissage' : ''} (+${pts})` : `🥅 ${o.name} : défaite en prolongation (+1)`,
+        body: score, link: '#/direct', dedupe: `ptg:${gameId}:${o.nhl_id}` });
+    }
+  }
   for (const o of owned) {
     const r = rows.find(x => x.nhl_id === o.nhl_id);
     const pts = r.goals + r.assists;

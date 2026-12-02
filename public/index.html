@@ -2726,6 +2726,13 @@ const vAdmin = run(async () => {
   if (!S.me.isAdmin) { location.hash = '#/plus'; return; }
   const teams = await api('/api/admin/teams');
   api('/api/admin/stats/audit').then(renderAudit).catch(() => {});
+  api('/api/admin/push').then(P => {
+    const el = $('#pushAdmin'); if (!el) return;
+    const svc = x => /apple/.test(x) ? 'iPhone' : /google|fcm/.test(x) ? 'Android' : /mozilla/.test(x) ? 'Firefox' : x;
+    el.innerHTML = `${P.subscriptions.map(x => `<div class="pl"><span><b>${esc(x.team || (x.is_admin ? '🔑 Commissaire' : '?'))}</b> <span class="muted">· ${esc(svc(x.service))}</span>
+        <br><span style="font-size:12px" class="muted">${x.last_error && (!x.last_ok_at || x.last_error_at > x.last_ok_at) ? `⚠️ refusée ${ago(x.last_error_at)} : ${esc(x.last_error)}` : x.last_ok_at ? `✅ dernière ${ago(x.last_ok_at)} : ${esc(x.last_title || '')}` : 'aucun envoi encore'}</span></span></div>`).join('') || '<p>Aucun téléphone abonné.</p>'}
+      ${P.teamsWithout.length ? `<p style="font-size:13px;margin-top:8px">Sans notifications sur aucun téléphone : <b>${P.teamsWithout.map(esc).join(', ')}</b>. Ils doivent ouvrir l'application installée → ⚙️ Réglages → Activer les notifications.</p>` : ''}`;
+  }).catch(() => {});
   const c = S.config, lr = c.lastResult;
   const sorted = S.teams.slice().sort((a,b) => a.name.localeCompare(b.name, 'fr'));
   $('#view').innerHTML = `
@@ -2740,6 +2747,8 @@ const vAdmin = run(async () => {
       <div class="row"><select id="anDays"><option value="1">Bannière 1 jour</option><option value="3" selected>Bannière 3 jours</option><option value="7">Bannière 7 jours</option><option value="0">Jusqu'à ce que je la retire</option></select>
         <button class="btn small" style="flex:0;white-space:nowrap" onclick="sendAnnonce(this)">Publier</button></div>
     </div>
+
+    <div class="card"><h3>🔔 Notifications des poolers</h3><div id="pushAdmin" class="muted">Chargement…</div></div>
 
     <div class="card"><h3>Codes d'accès des poolers</h3>
       <p class="muted">Chaque équipe entre avec son code. « Nouveau code » remplace l'ancien et déconnecte ses appareils.
@@ -3076,7 +3085,7 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').cat
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S && !$('#sheet').classList.contains('open')) { refresh().catch(() => {}); pollNotifications(); } });
 
 // ---------- Notifications ----------
-const NOTIF_ICON = { annonce: '📢', wall: '💬', trade: '🚨', offer: '📨', waiver: '⏳', freeagent: '🆕', draft: '🎲', protection: '🛡️', highlight: '🔥', standings: '👑', admin: '🔑', reminder: '⏰', alert: '⚠️', summary: '☀️', nhl: '🔁' };
+const NOTIF_ICON = { mypoints: '🏒', annonce: '📢', wall: '💬', trade: '🚨', offer: '📨', waiver: '⏳', freeagent: '🆕', draft: '🎲', protection: '🛡️', highlight: '🔥', standings: '👑', admin: '🔑', reminder: '⏰', alert: '⚠️', summary: '☀️', nhl: '🔁' };
 let notifLast = Number(localStorageGet('pav_notif_last')) || 0, notifTimer = null, audioCtx = null;
 // Le son ne peut jouer qu'après un premier toucher de l'écran (règle des navigateurs).
 document.addEventListener('pointerdown', () => {
@@ -3194,10 +3203,19 @@ async function syncPush(){
   let sub = await reg.pushManager.getSubscription();
   const N = await api('/api/notifications?after=999999999');
   if (!N.publicKey) return;
-  const st = sub ? await api('/api/push/status', { endpoint: sub.endpoint }) : { subscribed: false };
-  if (st.subscribed && st.mine) return;
+  let st = sub ? await api('/api/push/status', { endpoint: sub.endpoint }) : { subscribed: false };
+  // Abonnement à refaire : annulé par Apple ou Google (le serveur l'a oublié), refusé au dernier envoi,
+  // ou fait avec une autre clé du serveur. On le jette et on en fait un neuf.
+  const keyOf = x => x ? btoa(String.fromCharCode(...new Uint8Array(x))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') : null;
+  const staleKey = sub && sub.options && sub.options.applicationServerKey && keyOf(sub.options.applicationServerKey) !== N.publicKey.replace(/=+$/, '');
+  if (sub && (!st.subscribed || st.lastError || staleKey)) {
+    const kinds = st.subscribed ? st.kinds : null;
+    await sub.unsubscribe().catch(() => {});
+    if (st.subscribed) await api('/api/push/unsubscribe', { endpoint: sub.endpoint }).catch(() => {});
+    sub = null; st = { subscribed: false, kinds };
+  } else if (st.subscribed && st.mine) return;
   if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlB64(N.publicKey) });
-  const kinds = st.subscribed ? st.kinds : Object.keys(N.kinds).filter(k => k !== 'admin' || S.me.isAdmin);
+  const kinds = st.kinds || Object.keys(N.kinds).filter(k => k !== 'admin' || S.me.isAdmin);
   await api('/api/push/subscribe', { subscription: sub.toJSON(), kinds });
 }
 
@@ -3363,6 +3381,8 @@ async function renderPush(N, rebound){
   const kinds = on ? st.kinds : Object.keys(N.kinds).filter(showKind);
   $('#pushBody').innerHTML = `
     <p class="muted">${on ? `✅ Les notifications sont activées sur ce téléphone, pour <b>${esc(myTeam() ? myTeam().name : '🔑 Commissaire')}</b>.` : 'Reçois les alertes même quand l\'application est fermée.'}</p>
+    ${on ? `<p class="muted" style="font-size:12px;margin-top:-4px" id="pushDiag">${st.lastError ? `⚠️ Dernier envoi refusé ${ago(st.lastErrorAt)} : <b>${esc(st.lastError)}</b>. Touche « Tester » : l'abonnement sera refait au besoin.`
+      : st.lastOkAt ? `Dernière notification envoyée à ton téléphone ${ago(st.lastOkAt)} : « ${esc(st.lastTitle || '')} ».` : 'Aucune notification envoyée à ce téléphone pour l\'instant.'}</p>` : ''}
     ${Object.entries(N.kinds).filter(([k]) => showKind(k)).map(([k, l]) => `<label class="pick"><input type="checkbox" class="pkind" value="${k}" ${kinds.includes(k) ? 'checked' : ''}> ${esc(l)}</label>`).join('')}
     <div class="row" style="margin-top:8px">
       <button class="btn small" id="pushOn">${on ? 'Enregistrer mes choix' : '🔔 Activer les notifications'}</button>
@@ -3376,7 +3396,14 @@ async function renderPush(N, rebound){
     toast('Notifications activées'); renderPush(N);
   });
   if (on) {
-    $('#pushTest').onclick = run(async () => { await api('/api/push/test', { endpoint: sub.endpoint }); toast('Notification de test envoyée'); });
+    $('#pushTest').onclick = run(async () => {
+      let r = await api('/api/push/test', { endpoint: sub.endpoint });
+      // Abonnement mort ou refusé : on le refait, puis on réessaie une fois.
+      if (!r.ok) { await syncPush().catch(() => {}); const s2 = await (await navigator.serviceWorker.ready).pushManager.getSubscription(); if (s2) r = await api('/api/push/test', { endpoint: s2.endpoint }); }
+      if (r.ok) toast(`✅ Envoyée (${r.service.includes('apple') ? 'Apple' : r.service.includes('google') ? 'Google' : r.service} l'a acceptée). Elle devrait arriver dans quelques secondes.`);
+      else alert(`⚠️ La notification n'a pas pu être envoyée :\n${r.error}\n\nEssaie : Réglages de l'iPhone → Notifications → Pool à vie → Autoriser. Puis ici : Désactiver, puis Activer.`);
+      renderPush(N);
+    });
     $('#pushOff').onclick = run(async () => { await api('/api/push/unsubscribe', { endpoint: sub.endpoint }); await sub.unsubscribe(); toast('Notifications désactivées'); renderPush(N); });
   }
 }
